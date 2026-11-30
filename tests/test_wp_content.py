@@ -138,6 +138,83 @@ def test_trailing_bytes_after_the_stream_are_ignored() -> None:
     assert decode(gzip.compress(TEXT) + b"junk", "gzip") == TEXT
 
 
+# ---- gzip bodies of several members ----------------------------------------
+# Expected values follow urllib3's GzipDecoder, which Website Monitoring 2.9.7
+# used through requests: every member is decoded; the first bytes after a member
+# that are not a gzip member end the body silently, and everything after them is
+# ignored, later members included. Unlike urllib3, a member that has begun (its
+# magic bytes arrived) and does not end is an error, as for the first member.
+
+MEMBER_1 = gzip.compress(b"part1-")
+MEMBER_2 = gzip.compress(b"part2")
+
+
+@pytest.mark.parametrize("step", [0, 1, 7, DECODE_STEP])
+def test_every_gzip_member_is_decoded(step: int) -> None:
+    assert decode(MEMBER_1 + MEMBER_2, "gzip", step) == b"part1-part2"
+
+
+def test_three_members_and_an_empty_one() -> None:
+    body = MEMBER_1 + gzip.compress(b"") + MEMBER_2 + gzip.compress(b"-part3")
+    assert decode(body, "gzip") == b"part1-part2-part3"
+
+
+def test_marker_only_in_the_second_member_is_found() -> None:
+    body = gzip.compress(b"<html>no marker here</html>") + gzip.compress(b"MARKER")
+    text = decode_body(decode(body, "gzip"), "text/html; charset=utf-8")
+    assert "MARKER" in text
+    assert content_hashes(text) == content_hashes("<html>no marker here</html>MARKER")
+
+
+@pytest.mark.parametrize("step", [0, 1])
+def test_limit_reached_inside_the_second_member(step: int) -> None:
+    decoder = BodyDecoder("gzip", limit=len(b"part1-") + 3)
+    body = MEMBER_1 + MEMBER_2
+    for chunk in (
+        [body[i : i + step] for i in range(0, len(body), step)] if step else [body]
+    ):
+        decoder.feed(chunk)
+    decoder.finish()
+    assert (bytes(decoder.body), decoder.full) == (b"part1-par", True)
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [MEMBER_2[:-5], MEMBER_2[:10], MEMBER_2[:2]],
+    ids=["trailer-cut", "header-only", "magic-only"],
+)
+def test_truncated_second_member_is_an_error(rest: bytes) -> None:
+    with pytest.raises(ContentDecodingError, match="ends before its gzip stream"):
+        _ = decode(MEMBER_1 + rest, "gzip")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (MEMBER_1 + MEMBER_2 + b"junk", b"part1-part2"),
+        (MEMBER_1 + b"junk" + MEMBER_2, b"part1-"),
+        (MEMBER_1 + b"\x00" * 8, b"part1-"),
+        (MEMBER_1 + b"\x00", b"part1-"),
+        (MEMBER_1 + b"\x1f", b"part1-"),
+    ],
+    ids=["after-second", "between", "zeros", "one-zero", "lone-1f"],
+)
+def test_trailing_garbage_after_a_member_ends_the_body(
+    body: bytes, expected: bytes
+) -> None:
+    assert decode(body, "gzip") == expected
+    assert decode(body, "gzip", 1) == expected
+
+
+def test_members_inside_a_stacked_coding() -> None:
+    assert decode(deflate(MEMBER_1 + MEMBER_2), "gzip, deflate") == b"part1-part2"
+
+
+def test_deflate_keeps_only_its_first_stream() -> None:
+    # Unchanged: deflate has no members; urllib3's DeflateDecoder ignored the rest.
+    assert decode(deflate(b"one") + deflate(b"two"), "deflate") == b"one"
+
+
 @pytest.fixture(scope="module")
 def bomb() -> bytes:
     """1 GiB of zeros, gzip-compressed to about 1 MB."""
