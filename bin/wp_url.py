@@ -49,6 +49,32 @@ def redirect_url(base: str, location: str) -> str:
     return prepare_url(urljoin(base, location.strip()))
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def keeps_authorization(old_url: str, new_url: str) -> bool:
+    """Whether a redirect from old_url to new_url keeps the Authorization
+    header, by requests' Session.should_strip_auth, which Website Monitoring
+    applied to every hop: the host, scheme and port must all match (a missing
+    port is the scheme's default), except that http on port 80 may move to
+    https on port 443 on the same host."""
+    old, new = urlsplit(old_url), urlsplit(new_url)
+    if old.hostname != new.hostname:
+        return False
+    if (
+        old.scheme == "http"
+        and old.port in (80, None)
+        and new.scheme == "https"
+        and new.port in (443, None)
+    ):
+        return True
+    changed_scheme = old.scheme != new.scheme
+    default_port = (_DEFAULT_PORTS.get(old.scheme), None)
+    if not changed_scheme and old.port in default_port and new.port in default_port:
+        return True
+    return not changed_scheme and old.port == new.port
+
+
 def requote(url: str) -> str:
     """Percent-encode every character outside the unreserved and reserved sets.
 

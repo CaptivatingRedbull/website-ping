@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from urllib.request import parse_http_list, parse_keqv_list
 
 from logger import StanzaLogger
+from wp_url import keeps_authorization
 
 BASIC = "basic"
 DIGEST = "digest"
@@ -153,9 +154,13 @@ def basic_authorization(creds: Credentials) -> str:
 
 
 class AuthorizationHandler(urllib.request.BaseHandler):
-    """Adds one Authorization value to every request of a check that goes to the
-    host of the checked URL, redirects included; never to another host, like
-    requests, which dropped the header when a redirect left the host.
+    """Adds one Authorization value to the requests of a check, redirects
+    included, as long as every hop keeps it by requests' rule (see
+    keeps_authorization): same host, scheme and port, or http:80 to https:443.
+    Once a hop fails the rule, no later hop gets it, as requests had removed the
+    header from the request the later hops were built from.
+
+    One handler serves one check: it remembers the previous hop.
 
     It runs after the cookie handler, so Authorization goes out after Cookie, as
     in Website Monitoring's requests.
@@ -165,11 +170,16 @@ class AuthorizationHandler(urllib.request.BaseHandler):
     """After HTTPCookieProcessor (500)."""
 
     def __init__(self, url: str, authorization: str) -> None:
-        self.host: str | None = urlsplit(url).hostname
         self.authorization: str = authorization
+        self._previous: str = url
+        self._dropped: bool = False
 
     def http_request(self, req: urllib.request.Request) -> urllib.request.Request:
-        if urlsplit(req.full_url).hostname == self.host:
+        url = req.full_url
+        if not self._dropped and not keeps_authorization(self._previous, url):
+            self._dropped = True
+        self._previous = url
+        if not self._dropped:
             req.add_unredirected_header("Authorization", self.authorization)
         return req
 

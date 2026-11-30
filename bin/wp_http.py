@@ -12,11 +12,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import IO, Optional, cast
-from urllib.parse import urlsplit
 
 from compat import override
 from wp_deadline import Deadline
-from wp_url import HostNameError, redirect_url
+from wp_url import HostNameError, keeps_authorization, redirect_url
 
 REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 FOLLOWED_METHODS = frozenset({"GET", "HEAD"})
@@ -100,12 +99,12 @@ class LimitedRedirectHandler(urllib.request.HTTPRedirectHandler):
             fp.close()
             raise
         self.followed += 1
-        same_host = urlsplit(req.full_url).hostname == urlsplit(target).hostname
+        keep_auth = keeps_authorization(req.full_url, target)
         kept = {
             name: value
             for name, value in req.headers.items()
             if name.lower() not in _NOT_COPIED
-            and (same_host or name.lower() != "authorization")
+            and (keep_auth or name.lower() != "authorization")
         }
         # GET and HEAD carry no body, so 301/302/303 (body dropped) and 307/308
         # (method and body kept) all repeat the method without a body.
