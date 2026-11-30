@@ -190,6 +190,37 @@ def test_authorization_dropped_on_another_host(server: Recorder) -> None:
     assert [s.authorization for s in server.seen] == ["Basic eDp5", ""]
 
 
+@pytest.mark.parametrize(
+    ("source", "target", "kept"),
+    [
+        ("http://site.test/a", "https://site.test/b", True),
+        ("https://site.test/a", "https://site.test:443/b", True),
+        ("https://site.test/login", "http://site.test/", False),
+        ("http://site.test:8080/a", "https://site.test/b", False),
+        ("http://site.test:8080/a", "http://site.test:9090/b", False),
+    ],
+    ids=[
+        "http-to-https",
+        "default-port-written",
+        "downgrade",
+        "8080-to-https",
+        "port-change",
+    ],
+)
+def test_redirect_copies_authorization_by_requests_rule(
+    source: str, target: str, kept: bool
+) -> None:
+    # The same rule as AuthorizationHandler (requests' should_strip_auth) for an
+    # Authorization header set on the request itself.
+    request = urllib.request.Request(source, headers={"Authorization": "Basic eDp5"})
+    headers = HTTPMessage()
+    headers["Location"] = target
+    handler = LimitedRedirectHandler(5)
+    new = handler.redirect_request(request, io.BytesIO(), 302, "Found", headers, target)
+    assert new is not None
+    assert ("Basic eDp5" if kept else None) == new.get_header("Authorization")
+
+
 def test_location_is_percent_encoded_as_utf8(server: Recorder) -> None:
     status, _ = fetch(server, "/to-unicode", 5)
     assert status == 200

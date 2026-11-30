@@ -188,13 +188,113 @@ def test_basic_authorization_latin1_then_utf8() -> None:
     assert basic_authorization(Credentials("u", "пароль")) == f"Basic {utf8}"
 
 
-def test_authorization_only_to_the_checked_host() -> None:
-    handler = AuthorizationHandler("http://site.test:8080/a", "Basic x")
-    same = urllib.request.Request("https://site.test/redirected")
-    other = urllib.request.Request("http://elsewhere.test/")
-    assert handler.http_request(same).unredirected_hdrs == {"Authorization": "Basic x"}
-    assert handler.http_request(other).unredirected_hdrs == {}
-    assert "Authorization" not in same.headers  # a redirect does not copy it
+# Expected values follow requests' Session.should_strip_auth, which Website
+# Monitoring 2.9.7 applied to every redirect hop: keep Authorization only when
+# host, scheme and port all match (a missing port is the scheme's default), or
+# for http on port 80 to https on port 443 on the same host.
+AUTHORIZATION_HOPS = [
+    pytest.param("http://site.test/a", "http://site.test/b", True, id="same-url-root"),
+    pytest.param(
+        "http://site.test/a", "http://elsewhere.test/", False, id="other-host"
+    ),
+    pytest.param(
+        "https://site.test/a", "https://elsewhere.test/", False, id="other-host-https"
+    ),
+    pytest.param(
+        "http://site.test/a",
+        "https://site.test/b",
+        True,
+        id="http-to-https-default-ports",
+    ),
+    pytest.param(
+        "http://site.test:80/a",
+        "https://site.test:443/b",
+        True,
+        id="http-80-to-https-443-explicit",
+    ),
+    pytest.param(
+        "http://site.test/a",
+        "https://site.test:8443/b",
+        False,
+        id="http-to-https-other-port",
+    ),
+    pytest.param(
+        "http://site.test:8080/a", "https://site.test/b", False, id="http-8080-to-https"
+    ),
+    pytest.param(
+        "https://site.test/a",
+        "https://site.test:443/b",
+        True,
+        id="same-scheme-default-port-written",
+    ),
+    pytest.param(
+        "http://site.test:80/a",
+        "http://site.test/b",
+        True,
+        id="same-scheme-default-port-dropped",
+    ),
+    pytest.param(
+        "https://site.test/login",
+        "http://site.test/",
+        False,
+        id="https-to-http-downgrade",
+    ),
+    pytest.param(
+        "https://site.test:443/a",
+        "http://site.test:80/b",
+        False,
+        id="https-443-to-http-80",
+    ),
+    pytest.param(
+        "http://site.test:8080/a",
+        "http://site.test:9090/b",
+        False,
+        id="port-change-same-scheme",
+    ),
+    pytest.param(
+        "https://site.test/a",
+        "https://site.test:8443/b",
+        False,
+        id="default-to-other-port",
+    ),
+    pytest.param(
+        "http://site.test:8080/a", "http://site.test:8080/b", True, id="same-other-port"
+    ),
+]
+
+
+@pytest.mark.parametrize(("checked", "hop", "kept"), AUTHORIZATION_HOPS)
+def test_authorization_on_a_redirect_hop(checked: str, hop: str, kept: bool) -> None:
+    handler = AuthorizationHandler(checked, "Basic x")
+    first = handler.http_request(urllib.request.Request(checked))
+    assert first.unredirected_hdrs == {"Authorization": "Basic x"}
+    redirected = handler.http_request(urllib.request.Request(hop))
+    expected = {"Authorization": "Basic x"} if kept else {}
+    assert redirected.unredirected_hdrs == expected
+    assert "Authorization" not in redirected.headers  # a redirect does not copy it
+
+
+def test_authorization_stays_dropped_after_a_hop_drops_it() -> None:
+    # requests removed the header at the hop that failed the rule; later hops
+    # were built from that request, so it never came back, even to the
+    # checked URL itself.
+    handler = AuthorizationHandler("https://site.test/a", "Basic x")
+    hops = ["https://site.test/a", "https://site.test:8443/b", "https://site.test/c"]
+    sent = [
+        handler.http_request(urllib.request.Request(u)).unredirected_hdrs for u in hops
+    ]
+    assert sent == [{"Authorization": "Basic x"}, {}, {}]
+
+
+def test_authorization_follows_each_hop_not_only_the_checked_url() -> None:
+    # http:80 -> https:443 keeps it (the exception), and the next hop is
+    # compared with the https hop it came from.
+    handler = AuthorizationHandler("http://site.test/a", "Basic x")
+    hops = ["http://site.test/a", "https://site.test/b", "https://site.test/c"]
+    sent = [
+        handler.http_request(urllib.request.Request(u)).unredirected_hdrs for u in hops
+    ]
+    assert sent == [{"Authorization": "Basic x"}] * 3
 
 
 # ---- checks against the target's auth routes --------------------------------
