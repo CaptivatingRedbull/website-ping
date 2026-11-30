@@ -41,29 +41,62 @@ def content_codings(header: str | None) -> tuple[str, ...] | None:
     return tuple(reversed(codings))
 
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
 class _Stage:
     """One coding. deflate is tried with the zlib wrapper first and, when that
-    fails before any output, as raw deflate, which some servers send."""
+    fails before any output, as raw deflate, which some servers send.
+
+    gzip decodes every member, as urllib3's GzipDecoder did: data after a member
+    starts the next one. The first bytes after a member that are not a gzip
+    member end the body there; they and everything after them are ignored. A
+    later member that has begun (its magic bytes arrived) must end like the
+    first."""
 
     def __init__(self, coding: str) -> None:
         self.coding: str = coding
         self.fed: bool = False
         self._fallback: bool = coding == "deflate"
         self._held: bytearray = bytearray()
+        self._later: bool = False
+        """In a gzip member after the first."""
+        self._start: bytearray = bytearray()
+        """The first bytes of a later member, up to the magic's length."""
+        self._ignoring: bool = False
+        """Bytes after a member were not a member: ignore the rest."""
         self._obj = zlib.decompressobj(
             _GZIP_WBITS if coding == "gzip" else zlib.MAX_WBITS
         )
 
-    @property
-    def unconsumed_tail(self) -> bytes:
+    def next_input(self) -> bytes:
+        """The input left over from the last decompress call. For gzip, the
+        data after a finished member, which starts the next member."""
+        if self._ignoring:
+            # zlib keeps the refused bytes as unconsumed_tail after an error.
+            return b""
+        if self.coding == "gzip" and self._obj.eof and self._obj.unused_data:
+            rest = self._obj.unused_data
+            self._obj = zlib.decompressobj(_GZIP_WBITS)
+            self._later = True
+            self._start = bytearray()
+            return rest
         return self._obj.unconsumed_tail
 
     @property
     def eof(self) -> bool:
-        return self._obj.eof
+        if self._ignoring or self._obj.eof:
+            return True
+        # Bytes after a member that did not even start like one (zlib waits for
+        # a second byte before it refuses a header) end the body like garbage.
+        return self._later and bytes(self._start) != _GZIP_MAGIC
 
     def decompress(self, data: bytes, max_length: int) -> bytes:
+        if self._ignoring:
+            return b""
         self.fed = self.fed or bool(data)
+        if self._later and len(self._start) < len(_GZIP_MAGIC):
+            self._start += data[: len(_GZIP_MAGIC) - len(self._start)]
         if self._fallback:
             # Until the first output every byte so far was consumed (output stops
             # early only at max_length), so this is the whole input to replay.
@@ -71,6 +104,9 @@ class _Stage:
         try:
             out = self._obj.decompress(data, max_length)
         except zlib.error as exc:
+            if self._later:
+                self._ignoring = True
+                return b""
             if not self._fallback:
                 raise self._error(exc) from None
             self._fallback = False
@@ -83,6 +119,8 @@ class _Stage:
         return out
 
     def flush(self) -> bytes:
+        if self._ignoring:
+            return b""
         try:
             return self._obj.flush()
         except zlib.error as exc:
@@ -138,7 +176,7 @@ class BodyDecoder:
             out = stage.decompress(data, DECODE_STEP)
             if out:
                 self._push(index + 1, out)
-            data = stage.unconsumed_tail
+            data = stage.next_input()
             if not data and len(out) < DECODE_STEP:
                 return
 
