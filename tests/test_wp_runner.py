@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import signal
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import web_ping
 import wp_runner
 from logger import StanzaLogger, log_to_stderr, setup_logging
 from ping_check import CheckResult
@@ -354,6 +356,100 @@ def test_closed_stdout_stops_without_checkpoint(
     assert h.checkpoints.last_run("web_ping://a") is None
     assert h.checkpoints.last_run("web_ping://b") is None
     assert h.runner.run() == "stdout closed"
+
+
+# ---- writing events to the real stdout ---------------------------------------
+
+
+def _ascii_stdout(monkeypatch: pytest.MonkeyPatch) -> io.BytesIO:
+    """sys.stdout as under PYTHONIOENCODING=ascii or a C locale without
+    coercion; returns the bytes that reach splunkd."""
+    raw = io.BytesIO()
+    stdout = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
+    monkeypatch.setattr("sys.stdout", stdout)
+    return raw
+
+
+def test_non_ascii_event_on_an_ascii_stdout_is_written_as_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _ascii_stdout(monkeypatch)
+
+    def non_ascii(stanza_settings: Settings, _result: CheckResult) -> str:
+        return f"<title>Grüße aus München ✓ {stanza_settings['name']}</title>\n"
+
+    h = Harness(
+        tmp_path,
+        [settings("a"), settings("b")],
+        render_event=non_ascii,
+        write=web_ping.write_to_stdout,
+    )
+    assert h.cycle() == 2
+    assert not h.runner.stopping
+    assert raw.getvalue().decode("utf-8") == (
+        "<title>Grüße aus München ✓ a</title>\n<title>Grüße aus München ✓ b</title>\n"
+    )
+    assert h.checkpoints.last_run("web_ping://a") == h.clock.wall
+    assert h.checkpoints.last_run("web_ping://b") == h.clock.wall
+
+
+def test_closed_real_stdout_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ascii_stdout(monkeypatch).close()
+    h = Harness(tmp_path, [settings("a")], write=web_ping.write_to_stdout)
+    _ = h.cycle()
+    assert h.runner.stopping
+    assert h.checkpoints.last_run("web_ping://a") is None
+    assert h.runner.run() == "stdout closed"
+
+
+def test_broken_pipe_on_real_stdout_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_end, write_end = os.pipe()
+    os.close(read_end)  # splunkd went away
+    stdout = os.fdopen(write_end, "w", encoding="ascii")
+    monkeypatch.setattr("sys.stdout", stdout)
+    try:
+        h = Harness(tmp_path, [settings("a")], write=web_ping.write_to_stdout)
+        _ = h.cycle()
+        assert h.runner.stopping
+        assert h.checkpoints.last_run("web_ping://a") is None
+    finally:
+        try:
+            stdout.close()
+        except BrokenPipeError:
+            pass
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UnicodeEncodeError("ascii", "ü", 0, 1, "ordinal not in range(128)"),
+        OSError(5, "Input/output error"),
+        RuntimeError("unexpected"),
+    ],
+    ids=["encoding", "other-oserror", "other"],
+)
+def test_other_write_error_is_logged_for_the_stanza_and_the_runner_goes_on(
+    tmp_path: Path, log_file: Path, error: Exception
+) -> None:
+    def write(event: str) -> None:
+        if event.startswith("a="):
+            raise error
+        h.events.append(event)
+
+    h = Harness(tmp_path, [settings("a"), settings("b")], write=write)
+    assert h.cycle() == 2
+    assert not h.runner.stopping
+    assert h.events == ["b=200\n"]
+    # Checkpointed like an event that could not be built, so it does not loop.
+    assert h.checkpoints.last_run("web_ping://a") == h.clock.wall
+    lines = [line for line in log_text(log_file).splitlines() if "not written" in line]
+    assert len(lines) == 1 and "stanza=web_ping://a" in lines[0]
+    h.clock.advance(61)
+    assert h.cycle() == 2  # both run again on schedule
 
 
 def test_result_after_stop_is_neither_written_nor_checkpointed(tmp_path: Path) -> None:
