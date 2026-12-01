@@ -83,7 +83,11 @@ def format_event(
 
 
 def write_event(event: str, out: TextIO | None = None) -> None:
-    """Write one formatted event and flush, so splunkd receives it at once."""
+    """Write one formatted event as UTF-8 and flush, so splunkd receives it at
+    once. The bytes go to the stream's buffer, so the locale's encoding of
+    stdout (ASCII under PYTHONIOENCODING=ascii or a C locale) cannot refuse a
+    character; a lone surrogate, which UTF-8 cannot carry, becomes "?"."""
     stream: TextIO = out or sys.stdout
-    _ = stream.write(event)
-    stream.flush()
+    stream.flush()  # text written earlier goes out first
+    _ = stream.buffer.write(event.encode("utf-8", errors="replace"))
+    stream.buffer.flush()

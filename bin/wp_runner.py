@@ -173,12 +173,26 @@ Render = Callable[[Settings, CheckResult], str]
 Write = Callable[[str], None]
 
 
+def _stdout_closed(exc: Exception) -> bool:
+    """splunkd closed stdout: a broken pipe, or the ValueError Python raises for
+    a write to a closed file ("I/O operation on closed file", "write to closed
+    file"). Never an encoding error, which is also a ValueError."""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    return (
+        isinstance(exc, ValueError)
+        and not isinstance(exc, UnicodeError)
+        and "closed file" in str(exc)
+    )
+
+
 class Runner:
     """Runs every stanza on its interval until stopped.
 
     check runs one check; render turns its result into event XML; write sends
-    that to splunkd. A write that fails because stdout is closed stops the runner
-    (splunkd closes stdout when it stops the input).
+    that to splunkd. A write that fails because stdout is closed (a broken pipe or
+    a closed file) stops the runner, as splunkd closes stdout when it stops the
+    input; any other failed write loses only that event.
     """
 
     def __init__(
@@ -405,14 +419,21 @@ class Runner:
         self._save(entry, last_ran)
 
     def _write_event(self, entry: _Stanza, event: str) -> bool:
+        """Write the event. False when the runner is stopping: stdout is closed,
+        so the stanza is not checkpointed. Any other failure loses only this
+        event; it is logged for the stanza, which is checkpointed so it does
+        not loop."""
         with self._write_lock:
             if self.stopping:
                 return False
             try:
                 self._write(event)
-            except (OSError, ValueError) as exc:
-                # BrokenPipeError, or ValueError for a closed file: splunkd is
-                # stopping the input.
+            except Exception as exc:  # noqa: BLE001 - one event must not stop the others
+                if not _stdout_closed(exc):
+                    entry.log.error(
+                        "event not written: %s", f"{type(exc).__name__}: {exc}"[:200]
+                    )
+                    return True
                 entry.log.warning("event not written, stdout closed (%s)", exc)
                 self.stop("stdout closed")
                 return False

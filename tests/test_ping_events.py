@@ -111,10 +111,12 @@ def test_format_event_is_well_formed_with_odd_text() -> None:
     assert node.find("done") is not None
 
 
-def test_write_event_writes_and_flushes() -> None:
-    out = io.StringIO()
-    write_event("<stream></stream>", out)
-    assert out.getvalue() == "<stream></stream>"
+def test_write_event_writes_utf8_whatever_the_stream_encoding() -> None:
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="ascii")
+    _ = out.write("<stream>")  # text written before goes out first
+    write_event("<data>Grüße ✓ \ud800</data></stream>", out)
+    assert raw.getvalue() == "<stream><data>Grüße ✓ ?</data></stream>".encode()
 
 
 # ---- Golden fixtures ---------------------------------------------------------
