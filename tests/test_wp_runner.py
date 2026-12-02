@@ -856,7 +856,7 @@ def test_checks_start_on_the_old_snapshot_while_a_refresh_hangs(
         assert returns_promptly(h.runner.tick)
         assert splunkd.entered.wait(2)
         assert h.executor.run_all() == 1 and seen == [500, 500]
-        clock.advance(60)
+        clock.advance(61)
         assert returns_promptly(h.runner.tick)
         assert h.executor.run_all() == 1 and seen == [500, 500, 500]
         assert splunkd.conf_calls == 2  # startup load and one refresh at a time
@@ -864,7 +864,7 @@ def test_checks_start_on_the_old_snapshot_while_a_refresh_hangs(
         wait_until(
             lambda: (snap := cache.snapshot) is not None and snap.generation == 2
         )
-        clock.advance(60)
+        clock.advance(61)
         assert h.cycle() == 1 and seen[-1] == 700
     finally:
         splunkd.release.set()

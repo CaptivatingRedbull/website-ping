@@ -410,8 +410,9 @@ class Snapshot:
 
 class ConfigCache:
     """Holds the last good configuration and passwords and refreshes them every
-    REFRESH_SECONDS. Call refresh_if_due() from one thread (the scheduler); any
-    thread may read snapshot.
+    REFRESH_SECONDS. Call refresh_if_due() from one thread at a time: it waits for
+    splunkd, so ConfigContexts runs it on a thread of its own. Any thread may read
+    snapshot and due().
 
     A failed refresh keeps the old values with one WARN per run of failures. Until
     the first load succeeds snapshot is None, which means no check may run: a check
@@ -442,8 +443,13 @@ class ConfigCache:
         with self._lock:
             return self._snapshot
 
+    def due(self) -> bool:
+        """A load is due: the first load, a retry or a refresh. Never waits."""
+        return self._clock() >= self._next_attempt
+
     def refresh_if_due(self) -> Snapshot | None:
-        """Load when due (first load, retry or refresh); returns the snapshot to use."""
+        """Load when due (first load, retry or refresh); returns the snapshot to use.
+        Any failure counts as a failed attempt, so refreshing never stops."""
         now = self._clock()
         if now < self._next_attempt:
             return self.snapshot
@@ -452,6 +458,9 @@ class ConfigCache:
             passwords = load_passwords(self._client)
         except SplunkdError as exc:
             return self._failed(now, str(exc))
+        except Exception as exc:  # noqa: BLE001 - see docstring
+            self._log.debug("unexpected error reading configuration", exc_info=True)
+            return self._failed(now, f"{type(exc).__name__}: {exc}"[:200])
         with self._lock:
             generation = 1 if self._snapshot is None else self._snapshot.generation + 1
             self._snapshot = Snapshot(app, passwords, generation)

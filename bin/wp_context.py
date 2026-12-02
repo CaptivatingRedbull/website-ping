@@ -3,10 +3,15 @@
 A CheckContext holds the stanza's settings plus what website_monitoring.conf and
 storage/passwords give that stanza. The scheduler builds it from the latest
 configuration, so a refresh never changes a check that is already running.
+
+Reading the configuration from splunkd can take a REST timeout or two, so it runs
+on a thread of its own: the scheduler keeps expiring deadlines, starting checks
+on the last good configuration and noticing a stop meanwhile.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 from logger import StanzaLogger
@@ -74,11 +79,15 @@ class BuiltinContexts:
 
 class ConfigContexts:
     """Contexts from website_monitoring.conf and storage/passwords, through a
-    ConfigCache. Used by the scheduler thread only."""
+    ConfigCache. Used by the scheduler thread only; the cache is refreshed on a
+    daemon thread, at most one at a time. A refresh still running when the input
+    stops is abandoned (splunk.rest cannot be interrupted); the process exit ends
+    it."""
 
     def __init__(self, cache: ConfigCache) -> None:
         self._cache: ConfigCache = cache
         self._snapshot: Snapshot | None = None
+        self._refresh: threading.Thread | None = None
         self._warned_unknown: set[str] = set()
         self._warned_no_password: set[str] = set()
         self._warned_proxy: set[tuple[str, str]] = set()
@@ -87,9 +96,17 @@ class ConfigContexts:
         """(stanza, what) -> generation it was last logged for."""
 
     def ready(self) -> bool:
-        """Load or refresh the configuration when due. False until it was read
-        once: then no check may start."""
-        self._snapshot = self._cache.refresh_if_due()
+        """Start loading or refreshing the configuration in the background when
+        due; never waits for splunkd. Checks use the last good configuration
+        until a refresh finishes. False until it was read once: then no check may
+        start."""
+        running = self._refresh is not None and self._refresh.is_alive()
+        if not running and self._cache.due():
+            self._refresh = threading.Thread(
+                target=self._cache.refresh_if_due, name="web_ping-config", daemon=True
+            )
+            self._refresh.start()
+        self._snapshot = self._cache.snapshot
         return self._snapshot is not None
 
     def context(self, settings: Settings, log: StanzaLogger) -> CheckContext | None:
