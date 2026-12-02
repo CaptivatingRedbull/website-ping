@@ -187,13 +187,6 @@ def diffs_unallowed(diffs: list[golden.FieldDiff]) -> list[golden.FieldDiff]:
     return [golden.FieldDiff(d.field, d.expected, d.actual) for d in diffs]
 
 
-def test_any_field_allows_everything() -> None:
-    old = event("a=1 b=2", sourcetype=CHECK)
-    new = event("b=3", source="web_ping://other")
-    diffs = golden.compare(old, new, allowed={golden.ANY_FIELD})
-    assert diffs and golden.failing(diffs) == []
-
-
 def test_response_events_compare_raw_as_a_whole() -> None:
     old = event("0123456789", sourcetype=RESPONSE)
     new = event("01234", sourcetype=RESPONSE)

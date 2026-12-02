@@ -36,7 +36,6 @@ VOLATILE_HEADERS = frozenset(
 NEAR_INDEX_TIME = 600.0
 """An event _time this close to _indextime was assigned at arrival, so it is volatile.
 A _time further away was extracted from the event and is kept (see normalise_time)"""
-ANY_FIELD = "*"
 UNSET_HOST = "$decideOnStartup"
 """The host splunkd passes to an input whose stanza sets none; 2.9.7 wrote it as is."""
 INPUT_TIME = "event time set by the input instead of extracted from the text"
@@ -44,10 +43,13 @@ GUESSED_CHARSET = (
     "charset guessed by 2.9.7 (Windows-1253 for these bytes), decoded as UTF-8"
 )
 ONE_CONNECTION = "one connection per request"
+TOTAL_DEADLINE = (
+    "timeout is a total deadline in website-ping: the body trickles for 16 s, longer"
+    " than timeout=5, while 2.9.7's timeout bounded each read and was met"
+)
 
 ALLOWED_DIFFERENCES: Mapping[str, Mapping[str, str]] = {
-    # title -> {field -> reason}; "*" as title applies to every scenario,
-    # "*" as field allows every field of that scenario.
+    # title -> {field -> reason}; "*" as title applies to every scenario.
     "*": {
         "error": "new in website-ping (additive)",
         # Response headers that follow the request's Connection header.
@@ -57,8 +59,20 @@ ALLOWED_DIFFERENCES: Mapping[str, Mapping[str, str]] = {
     },
     "date-in-title": {"_time": INPUT_TIME, "timestamp": INPUT_TIME},
     "body-lines": {"_time": INPUT_TIME, "timestamp": INPUT_TIME},
-    "slow-body": {ANY_FIELD: "timeout is a total deadline in website-ping"},
-    "trickled-body": {ANY_FIELD: "timeout is a total deadline in website-ping"},
+    # The check times out in website-ping and has no response: every field the
+    # response sets differs. slow-body times out in both and is compared as is.
+    "trickled-body": {
+        field: TOTAL_DEADLINE
+        for field in (
+            "response_code",
+            "total_time",
+            "request_time",
+            "timed_out",
+            "content_md5",
+            "content_sha224",
+            "content_size",
+        )
+    },
     # A body without a charset in Content-Type and not of a text type: 2.9.7 let
     # chardet guess the charset, website-ping decodes UTF-8. The size stays the
     # same here (one character per byte either way).
@@ -493,8 +507,8 @@ def compare(
 ) -> list[FieldDiff]:
     """Every difference between two normalised events: sourcetype, source, the
     field set and values, and for check events the order of the fields in _raw
-    and how each value is quoted. Differences on allowed fields (or on any field
-    when allowed holds "*") are returned with allowed=True."""
+    and how each value is quoted. Differences on allowed fields are returned with
+    allowed=True."""
     diffs: list[FieldDiff] = []
     for name in ("sourcetype", "source"):
         if golden.fields.get(name) != actual.fields.get(name):
@@ -518,7 +532,7 @@ def compare(
 
 
 def _mark(diff: FieldDiff, allowed: Collection[str]) -> FieldDiff:
-    if ANY_FIELD in allowed or diff_field(diff) in allowed:
+    if diff_field(diff) in allowed:
         return FieldDiff(diff.field, diff.expected, diff.actual, allowed=True)
     return diff
 
@@ -556,8 +570,8 @@ def _compare_raw(golden: str, actual: str) -> list[FieldDiff]:
 
 def diff_field(diff: FieldDiff) -> str:
     """The event field a difference is about: "_raw:error" is about error.
-    "_raw order" is about no single field, so only "*" allows it (fields added by
-    website-ping do not change the order of the common fields)."""
+    "_raw order" is about no single field, so no field's allowance covers it
+    (fields added by website-ping do not change the order of the common fields)."""
     return diff.field.split(":", 1)[1] if diff.field.startswith("_raw:") else diff.field
 
 

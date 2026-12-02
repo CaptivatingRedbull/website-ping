@@ -508,15 +508,19 @@ def check_fields(title: str) -> dict[str, golden.FieldValue]:
 
 def _content_titles() -> list[str]:
     """Scenarios on the plain target whose fixture has content fields, without
-    authentication (stored passwords are not read in unit tests) and without an
-    allowed difference on every field."""
+    authentication (stored passwords are not read in unit tests) and with at
+    least one content field that is not an allowed difference."""
     return [
         s.title
         for s in parity.PARITY_SCENARIOS
         if s.url.startswith(parity.T)
         and "username" not in s.settings
-        and golden.ANY_FIELD not in golden.allowed_fields(s.title)
         and "content_md5" in check_fields(s.title)
+        and any(
+            name not in golden.allowed_fields(s.title)
+            for name in CONTENT_FIELDS
+            if name in check_fields(s.title)
+        )
     ]
 
 
