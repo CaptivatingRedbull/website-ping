@@ -7,7 +7,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,7 +17,7 @@ import wp_runner
 from logger import StanzaLogger, log_to_stderr, setup_logging
 from ping_check import CheckResult
 from ping_config import Settings, build_settings
-from wp_context import CheckContext, make_context
+from wp_context import CheckContext, ConfigContexts, make_context
 from wp_deadline import Phases
 from wp_runner import (
     Checkpoints,
@@ -26,6 +26,7 @@ from wp_runner import (
     non_deviated,
     read_input_config,
 )
+from wp_splunk import CONF_PATH, ConfigCache, SplunkdError
 
 # ---- helpers ------------------------------------------------------------------
 
@@ -114,8 +115,9 @@ class Harness:
         write: wp_runner.Write | None = None,
         checkpoint_dir: Path | None = None,
         contexts: wp_runner.Contexts | None = None,
+        clock: Clock | None = None,
     ) -> None:
-        self.clock: Clock = Clock()
+        self.clock: Clock = clock or Clock()
         self.executor: ManualExecutor = ManualExecutor()
         self.events: list[str] = []
         self.checkpoints: Checkpoints = Checkpoints(
@@ -775,3 +777,194 @@ def test_no_stanzas_runs_idle(tmp_path: Path) -> None:
     runner.tick()
     assert not runner.stopping
     assert not os.listdir(tmp_path)
+
+
+# ---- configuration refresh off the scheduler thread -----------------------------
+# The real ConfigCache over a splunkd whose answers block, once armed, until the
+# test releases them: a refresh that hangs as splunk.rest.simpleRequest can for
+# its whole timeout.
+
+
+class SlowSplunkd:
+    def __init__(self) -> None:
+        self.body_length: str = "500"
+        self.down: bool = False
+        self.broken: bool = False
+        """Raise an unexpected error, not a SplunkdError."""
+        self.armed: bool = False
+        self.entered: threading.Event = threading.Event()
+        self.release: threading.Event = threading.Event()
+        self.conf_calls: int = 0
+        self._lock: threading.Lock = threading.Lock()
+
+    def get_json(self, path: str, params: Mapping[str, str]) -> Mapping[str, object]:
+        if path == CONF_PATH:
+            with self._lock:
+                self.conf_calls += 1
+        if self.down:
+            raise SplunkdError("down")
+        if self.broken:
+            raise RuntimeError("unexpected")
+        if self.armed:
+            self.entered.set()
+            assert self.release.wait(10)
+        if path != CONF_PATH:
+            return {"entry": []}
+        content = {"max_response_body_length": self.body_length}
+        return {"entry": [{"name": "wp_defaults", "content": content}]}
+
+
+def returns_promptly(call: Callable[[], object], timeout: float = 2.0) -> bool:
+    """Run call on another thread; True if it returned within timeout."""
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return not thread.is_alive()
+
+
+def refreshing(splunkd: SlowSplunkd, clock: Clock) -> ConfigCache:
+    """A cache with its first load done, as build_runner does at startup."""
+    cache = ConfigCache(
+        splunkd, clock=clock.monotonic, refresh_seconds=600, retry_seconds=30
+    )
+    _ = cache.refresh_if_due()
+    return cache
+
+
+def test_checks_start_on_the_old_snapshot_while_a_refresh_hangs(
+    tmp_path: Path,
+) -> None:
+    seen: list[int] = []
+
+    def check(context: CheckContext, phases: Phases) -> CheckResult:
+        seen.append(context.max_response_body_length)
+        return ok(context, phases)
+
+    clock, splunkd = Clock(), SlowSplunkd()
+    cache = refreshing(splunkd, clock)
+    h = Harness(
+        tmp_path,
+        [settings("a")],
+        check=check,
+        contexts=ConfigContexts(cache),
+        clock=clock,
+    )
+    try:
+        assert h.cycle() == 1 and seen == [500]
+        splunkd.body_length, splunkd.armed = "700", True
+        clock.advance(600)  # refresh and stanza both due
+        assert returns_promptly(h.runner.tick)
+        assert splunkd.entered.wait(2)
+        assert h.executor.run_all() == 1 and seen == [500, 500]
+        clock.advance(60)
+        assert returns_promptly(h.runner.tick)
+        assert h.executor.run_all() == 1 and seen == [500, 500, 500]
+        assert splunkd.conf_calls == 2  # startup load and one refresh at a time
+        splunkd.release.set()
+        wait_until(
+            lambda: (snap := cache.snapshot) is not None and snap.generation == 2
+        )
+        clock.advance(60)
+        assert h.cycle() == 1 and seen[-1] == 700
+    finally:
+        splunkd.release.set()
+
+
+def test_deadlines_expire_while_a_refresh_hangs(tmp_path: Path) -> None:
+    started, expired = threading.Event(), threading.Event()
+
+    def check(context: CheckContext, phases: Phases) -> CheckResult:
+        phases.start(context.settings["timeout"]).on_expire(expired.set)
+        started.set()
+        _ = expired.wait(5)
+        return ok(context, phases)
+
+    clock, splunkd = Clock(), SlowSplunkd()
+    events: list[str] = []
+    runner = Runner(
+        [settings("a", timeout="5")],
+        check,
+        render,
+        events.append,
+        Checkpoints(str(tmp_path)),
+        contexts=ConfigContexts(refreshing(splunkd, clock)),
+        clock=clock.time,
+        monotonic=clock.monotonic,
+        executor=ThreadPoolExecutor(max_workers=1),
+    )
+    try:
+        runner.tick()
+        assert started.wait(5)
+        splunkd.armed = True
+        clock.advance(600)  # the check is overdue and a refresh is due
+        assert returns_promptly(runner.tick)
+        assert expired.wait(1)
+        wait_until(lambda: events == ["a=200\n"])
+    finally:
+        splunkd.release.set()
+        _ = runner.shutdown(timeout=1)
+
+
+def test_no_check_before_the_first_load_even_while_it_hangs(tmp_path: Path) -> None:
+    clock, splunkd = Clock(), SlowSplunkd()
+    splunkd.down = True
+    cache = refreshing(splunkd, clock)
+    assert cache.snapshot is None  # the startup load failed
+    h = Harness(tmp_path, [settings("a")], contexts=ConfigContexts(cache), clock=clock)
+    try:
+        splunkd.down, splunkd.armed = False, True
+        clock.advance(30)  # retry due
+        assert returns_promptly(h.runner.tick)
+        assert splunkd.entered.wait(2)
+        assert h.executor.run_all() == 0
+        assert returns_promptly(h.runner.tick)
+        assert h.executor.run_all() == 0
+        splunkd.release.set()
+        wait_until(lambda: cache.snapshot is not None)
+        assert h.cycle() == 1
+    finally:
+        splunkd.release.set()
+
+
+def test_unexpected_refresh_error_keeps_the_old_snapshot_and_waits_to_retry(
+    tmp_path: Path, log_file: Path
+) -> None:
+    clock, splunkd = Clock(), SlowSplunkd()
+    cache = refreshing(splunkd, clock)
+    h = Harness(tmp_path, [settings("a")], contexts=ConfigContexts(cache), clock=clock)
+    splunkd.broken = True
+    clock.advance(600)
+    calls = splunkd.conf_calls
+    assert returns_promptly(h.runner.tick)
+    wait_until(lambda: splunkd.conf_calls == calls + 1)
+    assert h.executor.run_all() == 1  # the old snapshot still serves
+    for _ in range(3):
+        assert returns_promptly(h.runner.tick)
+    time.sleep(0.1)
+    assert splunkd.conf_calls == calls + 1  # retried after RETRY, not every tick
+    assert "RuntimeError: unexpected" in log_text(log_file)
+
+
+def test_stop_ends_run_while_a_refresh_hangs(tmp_path: Path) -> None:
+    clock, splunkd = Clock(), SlowSplunkd()
+    h = Harness(
+        tmp_path,
+        [settings("a")],
+        contexts=ConfigContexts(refreshing(splunkd, clock)),
+        clock=clock,
+    )
+    reasons: list[str] = []
+    try:
+        splunkd.armed = True
+        clock.advance(600)
+        thread = threading.Thread(target=lambda: reasons.append(h.runner.run()))
+        thread.start()
+        assert splunkd.entered.wait(2)
+        h.runner.on_signal(signal.SIGTERM, None)
+        thread.join(1)
+        assert not thread.is_alive() and reasons == ["SIGTERM"]
+        started = time.monotonic()
+        assert h.runner.shutdown(timeout=1) == 0
+        assert time.monotonic() - started < 1
+    finally:
+        splunkd.release.set()
