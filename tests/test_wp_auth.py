@@ -129,8 +129,11 @@ def headers(*challenges: str) -> Message:
 
 def test_detect_scheme_reads_every_header(log_file: Path) -> None:
     log = StanzaLogger("web_ping://auth", logging.DEBUG)
-    assert detect_scheme(lambda: headers("Negotiate", "NTLM"), log) == "ntlm"
-    assert detect_scheme(lambda: headers(), log) == BASIC
+    assert (
+        detect_scheme(lambda: headers("Negotiate", "NTLM"), "web_ping://auth", log)
+        == "ntlm"
+    )
+    assert detect_scheme(lambda: headers(), "web_ping://auth", log) == BASIC
     text = log_file.read_text(encoding="utf-8")
     assert "site offers authentication scheme ntlm" in text
     assert "site sent no WWW-Authenticate header, using basic" in text
@@ -140,7 +143,8 @@ def test_failed_probe_means_basic_with_a_warning(log_file: Path) -> None:
     def fail() -> NoReturn:
         raise ConnectionResetError("reset by peer")
 
-    assert detect_scheme(fail, StanzaLogger("web_ping://auth")) == BASIC
+    log = StanzaLogger("web_ping://auth")
+    assert detect_scheme(fail, "web_ping://auth", log) == BASIC
     line = log_file.read_text(encoding="utf-8").splitlines()[0]
     assert " WARN stanza=web_ping://auth " in line
     assert line.endswith(

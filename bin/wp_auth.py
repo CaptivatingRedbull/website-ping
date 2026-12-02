@@ -75,18 +75,23 @@ def scheme_of(offered: Sequence[str]) -> str:
     return match.group(1).lower() if match else BASIC
 
 
-def detect_scheme(probe: Callable[[], Message], log: StanzaLogger) -> str:
+def detect_scheme(probe: Callable[[], Message], stanza: str, log: StanzaLogger) -> str:
     """Send the probe and read the scheme from its response headers. Any failure
     of the probe means basic, as in Website Monitoring; the timed request then
-    shows whether the site is reachable."""
+    shows whether the site is reachable. A failure is warned about once per
+    stanza and outage: later failures log at DEBUG until a probe succeeds."""
     try:
         headers = probe()
     except Exception as exc:  # noqa: BLE001 - the probe must never end the check
-        log.warning(
-            "could not ask the site for its authentication scheme, using basic: %s",
-            _short(exc),
+        message = (
+            "could not ask the site for its authentication scheme, using basic: %s"
         )
+        if WARNED.first(stanza, _PROBE_FAILED):
+            log.warning(message, _short(exc))
+        else:
+            log.debug(message, _short(exc))
         return BASIC
+    WARNED.forget(stanza, _PROBE_FAILED)
     offered = challenges(headers)
     scheme = scheme_of(offered)
     if offered:
@@ -101,8 +106,8 @@ def _short(exc: BaseException) -> str:
 
 
 class WarnOnce:
-    """Warnings logged once per stanza and kind for the life of the process.
-    Checks run on several threads, so the set is guarded."""
+    """Warnings logged once per stanza and kind for the life of the process, or
+    until forgotten. Checks run on several threads, so the set is guarded."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
@@ -115,8 +120,16 @@ class WarnOnce:
             self._seen.add((stanza, kind))
             return True
 
+    def forget(self, stanza: str, kind: str) -> None:
+        """Warn again the next time: the condition warned about has ended."""
+        with self._lock:
+            self._seen.discard((stanza, kind))
+
 
 WARNED = WarnOnce()
+
+_PROBE_FAILED = "probe-failed"
+"""WarnOnce kind of a failed authentication probe; re-armed by a successful one."""
 
 
 def answer_for(scheme: str, stanza: str, log: StanzaLogger) -> str:

@@ -371,7 +371,9 @@ def check_url(context: CheckContext, phases: Phases | None = None) -> CheckResul
     answer = NONE
     if creds is not None:
         scheme = detect_scheme(
-            lambda: _probe(opener, url, settings, max_redirects, check_phases), slog
+            lambda: _probe(opener, url, settings, max_redirects, check_phases),
+            settings["stanza"],
+            slog,
         )
         answer = answer_for(scheme, settings["stanza"], slog)
 
