@@ -230,20 +230,31 @@ def test_search_head_clusters_replicate_the_settings_file(
     }
 
 
-_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_IPV4 = re.compile(
+    r"(?:^|[^\d\w.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"
+    r"(?!/[1-3]?\d(?:$|[^\d\w.]))(?=$|[^\d\w.])",
+    re.MULTILINE,
+)
+"""AppInspect's pattern: an IPv4 address not written as a CIDR network."""
+_ALLOWED_IPS = {"0.0.0.0", "255.255.255.255"}
 
 
 @pytest.mark.parametrize("flavor", ["drop-in", "side-by-side"])
-def test_no_public_ip_address_in_the_package(flavor: str) -> None:
-    """AppInspect check_hostnames_and_ips flags public addresses; examples use the
-    documentation ranges (RFC 5737) or private ones."""
-    public = [
-        f"{name}: {found}"
-        for name, text in package_texts(build_package("--flavor", flavor)).items()
-        for found in _IPV4.findall(text)
-        if ipaddress.ip_address(found).is_global
-    ]
-    assert public == []
+def test_no_ip_address_in_the_package(flavor: str) -> None:
+    """AppInspect check_hostnames_and_ips warns about every IPv4 address in the
+    app, public, private or for documentation alike, except loopback, 0.0.0.0,
+    255.255.255.255 and networks in CIDR form (10.0.0.0/8). Examples use host
+    names."""
+    found: list[str] = []
+    for name, text in package_texts(build_package("--flavor", flavor)).items():
+        for ip in _IPV4.findall(text):
+            try:
+                address = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if not address.is_loopback and ip not in _ALLOWED_IPS:
+                found.append(f"{name}: {ip}")
+    assert found == []
 
 
 def copy_app(tmp_path: Path) -> Path:
