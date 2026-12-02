@@ -7,6 +7,41 @@ change behaviour.
  
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
+### Security
+
+- A redirect no longer carries the `Authorization` header to a different
+  scheme or port. It was kept on any hop to the same host name, so a redirect
+  from `https://` to `http://` on that host sent the password in plain text.
+  The header is now kept by the rule Website Monitoring 2.9.7 used (requests):
+  host, scheme and port must match, except `http` on port 80 to `https` on port
+  443 on the same host. Each hop is compared with the one before it, and once a
+  hop drops the header no later hop gets it back.
+
+### Fixed
+
+- A gzip body made of several members is decoded in full, as Website Monitoring
+  did. Only the first member was decoded, so content checks, hashes and the body
+  event saw part of the body. Bytes after a member that are not a gzip member
+  end the body.
+- Events are written as UTF-8 whatever the locale of splunkd. A title with
+  non-ASCII characters under an ASCII or C locale stopped monitoring for every
+  input. Only a closed stdout stops the input now; any other failed write is
+  logged for its input in `website_ping.log`.
+- The configuration (`website_monitoring.conf` and stored passwords) is reloaded
+  in the background. A slow splunkd REST call held up every check and a stop
+  request for up to about a minute. Checks use the last good configuration until
+  the reload finishes.
+- A site that cannot be reached when its authentication scheme is probed logs
+  one WARN per outage instead of one per check. Later failures are logged at
+  DEBUG, and the warning returns after the next successful probe.
+- AppInspect warnings: `default/server.conf` replicates the settings file across
+  a search head cluster, Splunk Cloud's `sc_admin` may change the alert macros
+  `response_codes_to_alert_on`, `response_time_threshold` and
+  `response_time_threshold_warning`, and the `proxy_server` example in
+  `website_monitoring.conf.spec` names a host instead of an IP address.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
@@ -84,7 +119,8 @@ full list.
   in storage/passwords instead.
 - SOCKS proxies, NTLM and Negotiate authentication.
 - The lookup generator `web_ping_inputs_lookup_gen` and its lookup.
-[Unreleased]: https://github.com/CaptivatingRedbull/website-ping/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CaptivatingRedbull/website-ping/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/CaptivatingRedbull/website-ping/releases/tag/v0.2.1
 [0.2.0]: https://github.com/CaptivatingRedbull/website-ping/releases/tag/v0.2.0
 [0.1.0]: https://github.com/CaptivatingRedbull/website-ping/releases/tag/v0.1.0
  
