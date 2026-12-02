@@ -7,6 +7,8 @@ import base64
 import hashlib
 import json
 import logging
+import re
+import socket
 import threading
 import time
 import urllib.request
@@ -145,6 +147,71 @@ def test_failed_probe_means_basic_with_a_warning(log_file: Path) -> None:
         "could not ask the site for its authentication scheme, using basic:"
         " ConnectionResetError: reset by peer"
     )
+
+
+PROBE_FAILED = "could not ask the site for its authentication scheme"
+_LEVEL_AND_STANZA = re.compile(r" (DEBUG|INFO|WARN|ERROR) stanza=(\S+) ")
+
+
+def refused_url() -> str:
+    """A local URL nothing listens on: the probe fails at once."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = cast("tuple[str, int]", sock.getsockname())[1]
+    return f"http://127.0.0.1:{port}/"
+
+
+def check_with_credentials(stanza: str, url: str) -> CheckResult:
+    settings, _ = build_settings(
+        f"web_ping://{stanza}",
+        {
+            "url": url,
+            "interval": "30",
+            "timeout": "2",
+            "username": USER,
+            "log_level": "DEBUG",
+        },
+    )
+    return check_url(make_context(settings, password=PASSWORD))
+
+
+def probe_failures(log_file: Path) -> list[tuple[str, str]]:
+    """(level, stanza) of every failed-probe line, in order."""
+    found: list[tuple[str, str]] = []
+    for line in log_file.read_text(encoding="utf-8").splitlines():
+        match = _LEVEL_AND_STANZA.search(line)
+        if PROBE_FAILED in line and match:
+            found.append((match.group(1), match.group(2)))
+    return found
+
+
+def test_failed_probe_warns_once_per_stanza(log_file: Path) -> None:
+    down = refused_url()
+    for stanza in ("a", "a", "b", "a", "b"):
+        assert check_with_credentials(stanza, down).response_code is None
+    assert probe_failures(log_file) == [
+        ("WARN", "web_ping://a"),
+        ("DEBUG", "web_ping://a"),
+        ("WARN", "web_ping://b"),
+        ("DEBUG", "web_ping://a"),
+        ("DEBUG", "web_ping://b"),
+    ]
+
+
+def test_successful_probe_rearms_the_probe_warning(target: str, log_file: Path) -> None:
+    down = refused_url()
+    up = target + "/auth/basic/basic-plain"
+    assert check_with_credentials("a", down).response_code is None
+    assert check_with_credentials("a", down).response_code is None
+    assert check_with_credentials("a", up).response_code == 200  # the site is back
+    assert check_with_credentials("a", down).response_code is None  # a new outage
+    assert check_with_credentials("a", down).response_code is None
+    assert probe_failures(log_file) == [
+        ("WARN", "web_ping://a"),
+        ("DEBUG", "web_ping://a"),
+        ("WARN", "web_ping://a"),
+        ("DEBUG", "web_ping://a"),
+    ]
 
 
 def test_answer_for_warns_once_per_stanza_and_scheme(log_file: Path) -> None:
