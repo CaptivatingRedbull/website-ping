@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import configparser
+import ipaddress
 import re
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from wptest.conf import parse_conf
 
 ROOT = Path(__file__).absolute().parent.parent
 
@@ -51,6 +53,7 @@ EXPECTED_FILES = {
     "default/macros.conf",
     "default/props.conf",
     "default/savedsearches.conf",
+    "default/server.conf",
     "default/tags.conf",
     "default/transforms.conf",
     "default/website_monitoring.conf",
@@ -177,6 +180,7 @@ def test_side_by_side_changes_only_the_renamed_names(
         "default/app.conf",
         "default/inputs.conf",
         "default/props.conf",
+        "default/server.conf",
         "default/website_ping.conf",
         "metadata/default.meta",
     }
@@ -208,6 +212,38 @@ def test_side_by_side_uses_no_drop_in_name(side_by_side: Path) -> None:
     assert "> **Side-by-side build.**" in texts["README.md"]
     # The proxy password keeps the realm both apps share.
     assert "website_monitoring_app_proxy" in texts["README/website_ping.conf.spec"]
+
+
+@pytest.mark.parametrize(
+    ("flavor", "conf_name"),
+    [("drop-in", "website_monitoring"), ("side-by-side", "website_ping")],
+)
+def test_search_head_clusters_replicate_the_settings_file(
+    flavor: str, conf_name: str
+) -> None:
+    """AppInspect check_custom_conf_replication: the app's own conf file, under
+    the name this flavor ships it, is replicated across a search head cluster."""
+    texts = package_texts(build_package("--flavor", flavor))
+    assert f"default/{conf_name}.conf" in texts
+    assert parse_conf(texts["default/server.conf"]) == {
+        "shclustering": {f"conf_replication_include.{conf_name}": "true"}
+    }
+
+
+_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+
+
+@pytest.mark.parametrize("flavor", ["drop-in", "side-by-side"])
+def test_no_public_ip_address_in_the_package(flavor: str) -> None:
+    """AppInspect check_hostnames_and_ips flags public addresses; examples use the
+    documentation ranges (RFC 5737) or private ones."""
+    public = [
+        f"{name}: {found}"
+        for name, text in package_texts(build_package("--flavor", flavor)).items()
+        for found in _IPV4.findall(text)
+        if ipaddress.ip_address(found).is_global
+    ]
+    assert public == []
 
 
 def copy_app(tmp_path: Path) -> Path:

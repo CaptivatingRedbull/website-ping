@@ -55,12 +55,27 @@ def test_eventtype_and_tag_that_exclude_sites_from_the_alert() -> None:
     }
 
 
+def roles(access: str) -> dict[str, set[str]]:
+    """'read : [ * ], write : [ admin, power ]' as {"read": {"*"}, "write": {...}}."""
+    found: dict[str, set[str]] = {}
+    for part in access.split("]"):
+        if ":" not in part:
+            continue
+        name, _, listed = part.strip(" ,").partition(":")
+        found[name.strip()] = {
+            r.strip() for r in listed.strip(" [").split(",") if r.strip()
+        }
+    return found
+
+
 def test_every_object_is_exported_and_thresholds_are_writable_by_power() -> None:
+    """Every object is readable by everyone and exported; admins, Splunk Cloud's
+    sc_admin included, may change all of them; power may also change the alert
+    thresholds."""
     meta = read_conf("metadata/default.meta")
-    assert meta.pop("") == {
-        "access": "read : [ * ], write : [ admin, sc_admin ]",
-        "export": "system",
-    }
+    app = meta.pop("")
+    assert roles(app.pop("access")) == {"read": {"*"}, "write": {"admin", "sc_admin"}}
+    assert app == {"export": "system"}
     for kind in (
         "eventtypes",
         "lookups",
@@ -76,10 +91,12 @@ def test_every_object_is_exported_and_thresholds_are_writable_by_power() -> None
         "response_time_threshold",
         "response_time_threshold_warning",
     ):
-        assert meta.pop(f"macros/{macro}") == {
-            "access": "read : [ * ], write : [ admin, power ]",
-            "export": "system",
+        stanza = meta.pop(f"macros/{macro}")
+        assert roles(stanza.pop("access")) == {
+            "read": {"*"},
+            "write": {"admin", "sc_admin", "power"},
         }, macro
+        assert stanza == {"export": "system"}, macro
     assert meta == {}
 
 
