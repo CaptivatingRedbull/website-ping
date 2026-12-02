@@ -15,7 +15,7 @@
 proxy_server = <string>
 * The HTTP proxy that every request of the inputs using the stanza goes
   through, redirects included. proxy_ignore and NO_PROXY do not apply to it.
-* Examples: 1.2.3.4, proxy.example.com
+* Examples: 192.0.2.10, proxy.example.com
 * Default: blank (no proxy from this file; see proxy_ignore)
 
 proxy_port = <integer>

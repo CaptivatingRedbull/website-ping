@@ -113,6 +113,16 @@ def side_by_side_rewrites(version: str) -> tuple[Rewrite, ...]:
             (conf_file,),
         ),
         Rewrite(
+            "default/server.conf",
+            "default/server.conf",
+            (
+                Swap(
+                    "conf_replication_include.website_monitoring = ",
+                    "conf_replication_include.website_ping = ",
+                ),
+            ),
+        ),
+        Rewrite(
             "default/inputs.conf",
             "default/inputs.conf",
             (Swap("[web_ping]\n", "[website_ping]\n"),),
